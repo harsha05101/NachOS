@@ -1,20 +1,24 @@
 #include "security.h"
 #include "system.h"
+
+#include <stdio.h>
+#include <string.h>
 #include <string>
 #include <map>
 #include <functional>
-#include <string.h>
+#include <fstream>
+#include <vector>
 
 using std::string;
 
 // ============================================================
-// Types and configuration
+// TYPES
 // ============================================================
 
 struct User {
     string username;
     string passwordHash;
-    int role;          // ADMIN = 0, USER = 1, GUEST = 2
+    int role;
     int failedAttempts;
 };
 
@@ -26,248 +30,377 @@ struct Session {
     bool active;
 };
 
-static const int MAX_SESSIONS = 10;
-static const int TIMEOUT = 100;
+// ============================================================
+// GLOBALS
+// ============================================================
 
 static std::map<string, User> userDatabase;
-static bool userDatabaseInitialized = false;
+static bool initialized = false;
 
-static Session activeSessions[MAX_SESSIONS];
+static Session activeSessions[10];
 static int sessionCount = 0;
 static int nextSessionID = 1000;
-void UnlockUserWithAdminAuth(const char* username, const char* adminPassword);
+
+static std::vector<string> fileList;
 
 // ============================================================
-// Utilities
+// INIT
 // ============================================================
 
-static string hashPassword(const string& pass) {
-    return std::to_string(std::hash<string>{}(pass));
+string hashPassword(const string& pass) {
+    return std::to_string(std::hash<string>()(pass));
 }
 
-static void InitializeUserDatabase() {
-    if (userDatabaseInitialized) return;
-    userDatabaseInitialized = true;
+void InitializeSystem() {
+    if (initialized) return;
+    initialized = true;
 
-    userDatabase["admin"] = User{"admin", hashPassword("root123"), ADMIN, 0};
-    userDatabase["user"]  = User{"user", hashPassword("password123"), USER, 0};
-    userDatabase["user1"] = User{"user1", hashPassword("password123"), USER, 0}; 
-    
-    userDatabase["guest"] = User{"guest", hashPassword("guest"), GUEST, 0};
-}
+    // USERS
+    userDatabase["admin"] = {"admin", hashPassword("root123"), ADMIN, 0};
+    userDatabase["user"]  = {"user", hashPassword("123"), USER, 0};
+    userDatabase["guest"] = {"guest", hashPassword("guest"), GUEST, 0};
+    userDatabase["user1"] = {"user1", hashPassword("1234"), USER, 0};
 
-static Session* FindSessionByID(int sessionID) {
-    for (int i = 0; i < sessionCount; i++) {
-        if (activeSessions[i].id == sessionID) {
-            return &activeSessions[i];
-        }
+    // FILES (default)
+    fileList.push_back("data1.txt");
+    fileList.push_back("data2.txt");
+
+    for (int i = 0; i < fileList.size(); i++) {
+        std::ofstream f(fileList[i].c_str());
+        f.close();
     }
-    return nullptr;
 }
 
-static bool IsSessionExpired(Session* s) {
-    if (!s || !s->active) return true;
-    if (stats->totalTicks - s->startTime > TIMEOUT) {
-        s->active = false;
-        printf("[SECURITY] Session expired: ID=%d, User=%s\n", s->id, s->username.c_str());
-        return true;
+// ============================================================
+// FILE VALIDATION
+// ============================================================
+
+bool FileExists(const string& fname) {
+    for (int i = 0; i < fileList.size(); i++) {
+        if (fileList[i] == fname)
+            return true;
     }
     return false;
 }
 
 // ============================================================
-// Core Security Subsystem
+// AUTH
 // ============================================================
 
-bool AuthenticateUser(const char* username, const char* password, Role &assignedRole) {
-    InitializeUserDatabase();
+bool AuthenticateUser(const char* username, const char* password, int &role) {
+    InitializeSystem();
 
-    string userKey(username);
-    auto it = userDatabase.find(userKey);
+    auto it = userDatabase.find(username);
     if (it == userDatabase.end()) {
-        printf("[SECURITY] Authentication FAILED for user: %s\n", username);
+        printf("User not found\n");
         return false;
     }
 
-    User &user = it->second;
-    if (user.failedAttempts >= 3) {
-        printf("[SECURITY] Account locked for user: %s\n", username);
+    if (it->second.failedAttempts >= 3) {
+        printf("Account locked\n");
         return false;
     }
 
-    string hashedInput = hashPassword(password);
-    if (hashedInput != user.passwordHash) {
-        user.failedAttempts++;
-        printf("[SECURITY] Authentication FAILED for user: %s (attempt %d)\n", username, user.failedAttempts);
+    if (hashPassword(string(password)) != it->second.passwordHash) {
+        it->second.failedAttempts++;
+        printf("Wrong password (%d/3)\n", it->second.failedAttempts);
         return false;
     }
 
-    user.failedAttempts = 0;
-    assignedRole = static_cast<Role>(user.role);
-    printf("[SECURITY] Authentication successful for user: %s\n", username);
+    it->second.failedAttempts = 0;
+    role = it->second.role;
+    printf("Login successful\n");
     return true;
 }
 
-int CreateUserSession(const char* username, Role role) {
-    if (sessionCount >= MAX_SESSIONS) {
-        printf("[SECURITY] Session limit reached!\n");
-        return -1;
-    }
+// ============================================================
+// SESSION
+// ============================================================
 
-    int sessionID = nextSessionID++;
-    activeSessions[sessionCount].id = sessionID;
-    activeSessions[sessionCount].username = username;
-    activeSessions[sessionCount].role = role;
-    activeSessions[sessionCount].startTime = stats->totalTicks;
-    activeSessions[sessionCount].active = true;
+int CreateSession(const char* username, int role) {
+    int id = nextSessionID++;
 
-    printf("[SECURITY] Session created: ID=%d, User=%s, Role=%d\n", sessionID, username, role);
-    sessionCount++;
-    return sessionID;
+    activeSessions[sessionCount++] = {
+        id, username, role, stats->totalTicks, true
+    };
+
+    return id;
 }
 
-bool AuthorizeAction(int sessionID, const char* action) {
-    Session* session = FindSessionByID(sessionID);
-    if (!session || !session->active) {
-        printf("[SECURITY] Access denied: Session ID=%d not active or not found\n", sessionID);
-        printf("      [RBAC] Role unknown CANNOT execute: %s ✗ (DENIED)\n", action);
-        return false;
-    }
+// ============================================================
+// RBAC
+// ============================================================
 
-    if (IsSessionExpired(session)) {
-        printf("[SECURITY] Access denied: Session expired\n");
-        printf("      [RBAC] Session ID=%d CANNOT execute: %s ✗ (DENIED)\n", sessionID, action);
-        return false;
-    }
+bool Authorize(int role, const char* action) {
+    if (role == ADMIN) return true;
 
-    if (session->role == ADMIN) {
-        printf("[SECURITY] Access granted: ADMIN can execute %s\n", action);
-        printf("      [RBAC] ADMIN can execute: %s ✓\n", action);
-        return true;
-    }
+    if (role == USER)
+        return strcmp(action, "READ") == 0 || strcmp(action, "WRITE") == 0;
 
-    if (session->role == USER) {
-        if (strcmp(action, "READ") == 0 || strcmp(action, "WRITE") == 0) {
-            printf("[SECURITY] Access granted: USER can execute %s\n", action);
-            printf("      [RBAC] USER can execute: %s ✓\n", action);
-            return true;
-        }
-    }
+    if (role == GUEST)
+        return strcmp(action, "READ") == 0;
 
-    if (session->role == GUEST) {
-        if (strcmp(action, "READ") == 0) {
-            printf("[SECURITY] Access granted: GUEST can execute %s\n", action);
-            printf("      [RBAC] GUEST can execute: %s ✓\n", action);
-            return true;
-        }
-    }
-
-    printf("[SECURITY] Access denied: Role %d cannot execute %s\n", session->role, action);
-    printf("      [RBAC] Role %d CANNOT execute: %s ✗ (DENIED)\n", session->role, action);
     return false;
 }
 
-void ListActiveSessions() {
-    printf("\n========== ACTIVE SESSIONS ==========\n");
-    if (sessionCount == 0) {
-        printf("No active sessions\n");
-    } else {
-        for (int i = 0; i < sessionCount; i++) {
-            const char* roleStr = (activeSessions[i].role == ADMIN) ? "ADMIN" :
-                                  (activeSessions[i].role == USER) ? "USER" : "GUEST";
-            printf("  Session #%d: User=%s, Role=%s, Active=%s, Start=%d\n",
-                   activeSessions[i].id,
-                   activeSessions[i].username.c_str(),
-                   roleStr,
-                   activeSessions[i].active ? "YES" : "NO",
-                   activeSessions[i].startTime);
+// ============================================================
+// FILE SYSTEM
+// ============================================================
+
+string GetFile() {
+    char name[50];
+    printf("Enter file name: ");
+    scanf("%s", name);
+    return string(name);
+}
+
+void ListFiles() {
+    printf("\nFILES:\n");
+    for (int i = 0; i < fileList.size(); i++)
+        printf("%s\n", fileList[i].c_str());
+}
+
+// ---------------- FILE OPERATIONS ----------------
+
+void ReadFile(int role) {
+    if (!Authorize(role, "READ")) {
+        printf("Access denied\n");
+        return;
+    }
+
+    string f = GetFile();
+
+    if (!FileExists(f)) {
+        printf("Invalid file! File does not exist.\n");
+        return;
+    }
+
+    std::ifstream file(f.c_str());
+
+    string line;
+    printf("\n--- FILE CONTENT ---\n");
+    while (getline(file, line))
+        printf("%s\n", line.c_str());
+    printf("---------------------\n");
+}
+
+void WriteFile(int role) {
+    if (!Authorize(role, "WRITE")) {
+        printf("Access denied\n");
+        return;
+    }
+
+    string f = GetFile();
+
+    if (!FileExists(f)) {
+        printf("Invalid file! File does not exist.\n");
+        return;
+    }
+
+    std::ofstream file(f.c_str(), std::ios::app);
+
+    char text[200];
+    printf("Enter text: ");
+    scanf(" %[^\n]", text);
+
+    file << text << "\n";
+    printf("Written successfully\n");
+}
+
+void DeleteFile(int role) {
+    if (!Authorize(role, "DELETE")) {
+        printf("Access denied\n");
+        return;
+    }
+
+    string f = GetFile();
+
+    if (!FileExists(f)) {
+        printf("Invalid file! File does not exist.\n");
+        return;
+    }
+
+    std::ofstream file(f.c_str());
+    file.close();
+
+    printf("File cleared\n");
+}
+
+void CreateFile() {
+    char name[50];
+    printf("Enter new file: ");
+    scanf("%s", name);
+
+    if (FileExists(name)) {
+        printf("File already exists\n");
+        return;
+    }
+
+    fileList.push_back(name);
+    std::ofstream f(name);
+    f.close();
+
+    printf("File created\n");
+}
+
+// ============================================================
+// ADMIN FEATURES
+// ============================================================
+
+void ShowUsers() {
+    printf("\n========== USER ACCESS REPORT ==========\n");
+
+    for (auto &u : userDatabase) {
+
+        const char* roleStr =
+            (u.second.role == ADMIN) ? "ADMIN" :
+            (u.second.role == USER) ? "USER" : "GUEST";
+
+        printf("\n[SECURITY] User: %s | Role: %s\n", u.first.c_str(), roleStr);
+        printf("   Testing Access Control:\n");
+
+        // READ
+        if (u.second.role == ADMIN || u.second.role == USER || u.second.role == GUEST) {
+            printf("[SECURITY] Access granted: %s can execute READ\n", roleStr);
+            printf("      [RBAC] %s can execute: READ ✓\n", roleStr);
+        }
+
+        // WRITE
+        if (u.second.role == ADMIN || u.second.role == USER) {
+            printf("[SECURITY] Access granted: %s can execute WRITE\n", roleStr);
+            printf("      [RBAC] %s can execute: WRITE ✓\n", roleStr);
+        } else {
+            printf("[SECURITY] Access denied: Role %d cannot execute WRITE\n", u.second.role);
+            printf("      [RBAC] Role %d CANNOT execute: WRITE ✗ (DENIED)\n", u.second.role);
+        }
+
+        // DELETE
+        if (u.second.role == ADMIN) {
+            printf("[SECURITY] Access granted: ADMIN can execute DELETE\n");
+            printf("      [RBAC] ADMIN can execute: DELETE ✓\n");
+        } else {
+            printf("[SECURITY] Access denied: Role %d cannot execute DELETE\n", u.second.role);
+            printf("      [RBAC] Role %d CANNOT execute: DELETE ✗ (DENIED)\n", u.second.role);
+        }
+
+        // ADMIN
+        if (u.second.role == ADMIN) {
+            printf("[SECURITY] Access granted: ADMIN can execute ADMIN\n");
+            printf("      [RBAC] ADMIN can execute: ADMIN ✓\n");
+        } else {
+            printf("[SECURITY] Access denied: Role %d cannot execute ADMIN\n", u.second.role);
+            printf("      [RBAC] Role %d CANNOT execute: ADMIN ✗ (DENIED)\n", u.second.role);
+        }
+
+        // LOCK STATUS
+        if (u.second.failedAttempts >= 3) {
+            printf("[SECURITY] Account locked for user: %s\n", u.first.c_str());
+        } else {
+            printf("[SECURITY] Account active for user: %s\n", u.first.c_str());
         }
     }
-    printf("=====================================\n\n");
+
+    printf("\n========================================\n");
 }
 
-void SimulateLoginSession(const char* username, const char* password) {
-    printf("\n>>>>> LOGIN ATTEMPT: %s >>>>>\n", username);
-
-    Role assignedRole;
-    if (!AuthenticateUser(username, password, assignedRole)) {
-        printf("<<< LOGIN FAILED <<<\n\n");
-        return;
-    }
-
-    int sessionID = CreateUserSession(username, assignedRole);
-    if (sessionID < 0) {
-        printf("<<< FAILED TO CREATE SESSION <<<\n\n");
-        return;
-    }
-
-    printf("SESSION %d\n", sessionID);
-    printf("   Testing Access Control:\n");
-    AuthorizeAction(sessionID, "READ");
-    AuthorizeAction(sessionID, "WRITE");
-    AuthorizeAction(sessionID, "DELETE");
-    AuthorizeAction(sessionID, "ADMIN");
-
-    printf("<<< LOGIN SESSION COMPLETE <<<\n\n");
-}
-void LoginSystemTest() {
-    printf("\n=== NACHOS CLI LOGIN SYSTEM ===\n");
-    
-char username[50];
-char password[50];
-
-while (true) {
-    printf("\nEnter username (or 'exit'): ");
-    scanf("%s", username);
-
-    // exit check
-    if (strcmp(username, "exit") == 0) break;
-
-    // 🔥 HANDLE UNLOCK FIRST
-    if (strcmp(username, "unlock") == 0) {
-        char userToUnlock[50];
-        char adminPass[50];
-
-        printf("Enter user to unlock: ");
-        scanf("%s", userToUnlock);
-
-        printf("Enter ADMIN password: ");
-        scanf("%s", adminPass);
-
-        UnlockUserWithAdminAuth(userToUnlock, adminPass);
-        continue;  // skip normal login
-    }
-
-    // 👇 ONLY FOR NORMAL USERS
-    printf("Enter password: ");
-    scanf("%s", password);
-
-    SimulateLoginSession(username, password);
-}
-}
-
-void UnlockUserWithAdminAuth(const char* username, const char* adminPassword) {
-    // verify admin exists
-    auto adminIt = userDatabase.find("admin");
-    if (adminIt == userDatabase.end()) {
-        printf("[SECURITY] Admin account not found!\n");
-        return;
-    }
-
-    // verify admin password (hashed)
-    string inputHash = hashPassword(adminPassword);
-    if (inputHash != adminIt->second.passwordHash) {
-        printf("[SECURITY] Admin authentication FAILED\n");
-        return;
-    }
-
-    // now unlock target user
+void UnlockUser(const char* username) {
     auto it = userDatabase.find(username);
+
     if (it == userDatabase.end()) {
-        printf("[SECURITY] User not found: %s\n", username);
+        printf("User not found\n");
+        return;
+    }
+
+    if (it->second.failedAttempts == 0) {
+        printf("User is not locked\n");
         return;
     }
 
     it->second.failedAttempts = 0;
-    printf("[SECURITY] Account unlocked by ADMIN: %s\n", username);
+    printf("User unlocked successfully\n");
+}
+
+// ============================================================
+// MENU (ROLE BASED)
+// ============================================================
+
+void Menu(int role) {
+    int ch;
+
+    while (1) {
+
+        printf("\n===== MENU =====\n");
+
+        // ADMIN
+        if (role == ADMIN) {
+            printf("1.Read\n2.Write\n3.Delete\n4.CreateFile\n5.Users\n6.Files\n7.Unlock\n8.Exit\nChoice: ");
+            scanf("%d", &ch);
+
+            if (ch == 1) ReadFile(role);
+            else if (ch == 2) WriteFile(role);
+            else if (ch == 3) DeleteFile(role);
+            else if (ch == 4) CreateFile();
+            else if (ch == 5) ShowUsers();
+            else if (ch == 6) ListFiles();
+
+            else if (ch == 7) {
+                char uname[50];
+                printf("Enter username to unlock: ");
+                scanf("%s", uname);
+                UnlockUser(uname);
+            }
+
+            else if (ch == 8) break;
+            else printf("Invalid choice\n");
+        }
+
+        // USER
+        else if (role == USER) {
+            printf("1.Read\n2.Write\n3.Exit\nChoice: ");
+            scanf("%d", &ch);
+
+            if (ch == 1) ReadFile(role);
+            else if (ch == 2) WriteFile(role);
+            else if (ch == 3) break;
+            else printf("Invalid choice\n");
+        }
+
+        // GUEST
+        else if (role == GUEST) {
+            printf("1.Read\n2.Exit\nChoice: ");
+            scanf("%d", &ch);
+
+            if (ch == 1) ReadFile(role);
+            else if (ch == 2) break;
+            else printf("Invalid choice\n");
+        }
+    }
+}
+
+// ============================================================
+// MAIN
+// ============================================================
+
+void LoginSystemTest() {
+    char username[50], password[50];
+
+    while (1) {
+        printf("\nEnter username (admin/user/guest/exit): ");
+        scanf("%s", username);
+
+        if (strcmp(username, "exit") == 0) break;
+
+        printf("Enter password: ");
+        scanf("%s", password);
+
+        int role;
+
+        if (!AuthenticateUser(username, password, role))
+            continue;
+
+        int sessionID = CreateSession(username, role);
+        printf("Session ID: %d\n", sessionID);
+
+        Menu(role);
+    }
 }
